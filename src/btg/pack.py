@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 from dataclasses import dataclass
@@ -7,7 +8,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
-from .engine import Story, load_story
+import yaml
+
+from .engine import Story, has_glob, load_story, merge_includes
 
 PACK_SCHEMA_VERSION = 1
 ZIP_FIXED_DATETIME = (1980, 1, 1, 0, 0, 0)
@@ -127,7 +130,49 @@ def build_pack(story_dir: Path, out_path: Path, *, force: bool = False) -> PackR
     return PackResult(pack_path=out_path, files_written=len(files) + 2, manifest=manifest)
 
 
+def _glob_match(name: str, pattern: str) -> bool:
+    """Match like pathlib's glob does on disk: `*` stays in one folder, `**` spans folders."""
+
+    def _match(parts: tuple[str, ...], pats: tuple[str, ...]) -> bool:
+        if not pats:
+            return not parts
+        if pats[0] == "**":
+            return _match(parts, pats[1:]) or (bool(parts) and _match(parts[1:], pats))
+        return (
+            bool(parts) and fnmatch.fnmatchcase(parts[0], pats[0]) and _match(parts[1:], pats[1:])
+        )
+
+    return _match(PurePosixPath(name).parts, PurePosixPath(pattern).parts)
+
+
+def _pack_includes_missing(listed: set[str], scenes_text: str) -> list[str]:
+    """Return `includes:` entries that no file listed in the pack manifest satisfies."""
+    try:
+        raw = yaml.safe_load(scenes_text)
+    except yaml.YAMLError:
+        return []
+
+    includes = raw.get("includes") if isinstance(raw, dict) else None
+    if not isinstance(includes, list):
+        return []
+
+    missing: list[str] = []
+    for inc in includes:
+        pattern = inc.strip() if isinstance(inc, str) else ""
+        if not pattern or pattern in missing:
+            continue
+        found = (
+            any(_glob_match(name, pattern) for name in listed)
+            if has_glob(pattern)
+            else pattern in listed
+        )
+        if not found:
+            missing.append(pattern)
+    return missing
+
+
 def read_pack_scenes_text(pack_path: Path) -> str:
+    """Return the pack's raw scenes.yaml, without merging `includes:`."""
     pack_path = pack_path.expanduser().resolve()
     with ZipFile(pack_path, "r") as z:
         try:
@@ -135,6 +180,33 @@ def read_pack_scenes_text(pack_path: Path) -> str:
         except KeyError as e:
             raise ValueError("pack: missing scenes.yaml") from e
     return b.decode("utf-8")
+
+
+def _merged_story_text(z: ZipFile) -> str:
+    names = [n for n in z.namelist() if not n.endswith("/")]
+    if "scenes.yaml" not in names:
+        raise ValueError("pack: missing scenes.yaml")
+
+    def _read(name: str) -> str:
+        if name not in names:
+            raise ValueError(f"pack: include not found: {name}")
+        return z.read(name).decode("utf-8")
+
+    return merge_includes(
+        _read("scenes.yaml"),
+        source="pack",
+        expand=lambda pattern: sorted(n for n in names if _glob_match(n, pattern)),
+        read=_read,
+    )
+
+
+def read_pack_story_text(pack_path: Path) -> str:
+    """Read a story from a pack as YAML text, with any `includes:` already merged.
+
+    This makes `btg play/lint/replay --pack ...` behave the same as loading from disk.
+    """
+    with ZipFile(pack_path.expanduser().resolve(), "r") as z:
+        return _merged_story_text(z)
 
 
 def _is_hex_sha256(s: str) -> bool:
@@ -279,6 +351,17 @@ def verify_pack(pack_path: Path) -> VerifyResult:
                         errors.append(f"manifest.sha256: missing entry for {rel}")
                     elif expected != actual:
                         errors.append(f"sha mismatch: {rel}")
+
+                # Multi-file story support: ensure `includes:` entries are
+                # satisfied by the pack payload.
+                if "scenes.yaml" in names:
+                    try:
+                        scenes_text = z.read("scenes.yaml").decode("utf-8")
+                        missing = _pack_includes_missing(set(listed), scenes_text)
+                        for miss in missing:
+                            errors.append(f"pack: includes missing from payload: {miss}")
+                    except Exception:
+                        pass
 
                 allowed = set(listed) | {"pack_manifest.json", "manifest.sha256"}
                 extras = sorted(n for n in names if n not in allowed and not n.endswith("/"))

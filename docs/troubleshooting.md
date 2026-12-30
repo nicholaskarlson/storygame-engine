@@ -1,7 +1,7 @@
 # Troubleshooting
 
 This guide is for `storygame-engine` (CLI: `btg`).
-Website: storygame.ca
+Website: NEKpress.ca
 
 ## YAML won’t parse
 
@@ -19,8 +19,9 @@ Common authoring mistakes:
 
 - `goto` references a scene id that doesn't exist
 - duplicate scene ids
-- flags used in `requires_flags` / `set_flags` not declared in the top-level `flags:` list
+- flags used in `requires_flags` / `sets_flags` not declared in the top-level `flags:` list
 - terminal scenes that still have choices
+- a start scene whose choices are all hidden by flags or stats
 
 ## Windows notes
 
@@ -35,3 +36,11 @@ If `btg` isn’t found, run it through the venv:
 ```powershell
 .\.venv\Scripts\btg play
 ```
+
+## Text templating
+
+Scene text supports placeholders like `{energy}` and `{flags}`.
+
+- If you see a `TEMPLATE_UNKNOWN` warning, you used a placeholder name the engine doesn’t recognize.
+- If you see a `TEMPLATE_MALFORMED` error, you likely have an unmatched `{` or `}`.
+  Use `{{` and `}}` to include literal braces.

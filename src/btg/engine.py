@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
@@ -43,6 +44,44 @@ def _format_yaml_error(err: Exception, text: str, source: str | None) -> str:
 
 _STATE_FIELDS: set[str] = {"day", "energy", "support", "guilt", "warmth"}
 
+TEMPLATE_KEYS: set[str] = _STATE_FIELDS | {"flags"}
+TEMPLATE_TOKEN = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def render_text(text: str, state: GameState) -> str:
+    """Render tiny templates inside scene text.
+
+    Supported placeholders:
+      {day} {energy} {support} {guilt} {warmth} {flags}
+
+    Use '{{' and '}}' to escape literal braces.
+    """
+    if "{" not in text and "}" not in text:
+        return text
+
+    # Preserve escaped braces first.
+    s = text.replace("{{", "\x00").replace("}}", "\x01")
+
+    def _repl(m: re.Match[str]) -> str:
+        key = m.group(1)
+        if key not in TEMPLATE_KEYS:
+            return m.group(0)  # leave unknown placeholders unchanged
+        if key == "flags":
+            on = sorted(k for k, v in state.flags.items() if v)
+            return ", ".join(on) if on else "(none)"
+        val = getattr(state, key, None)
+        return str(val) if val is not None else m.group(0)
+
+    s = TEMPLATE_TOKEN.sub(_repl, s)
+    return s.replace("\x00", "{").replace("\x01", "}")
+
+
+@dataclass(frozen=True)
+class StateGate:
+    field: str
+    op: str
+    value: int
+
 
 @dataclass(frozen=True)
 class Choice:
@@ -53,6 +92,8 @@ class Choice:
     forbids_flags: tuple[str, ...] = ()
     sets_flags: tuple[str, ...] = ()
     clears_flags: tuple[str, ...] = ()
+    requires_state: tuple[StateGate, ...] = ()
+    forbids_state: tuple[StateGate, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -86,6 +127,70 @@ def _as_str_list(value: Any, *, field: str, ctx: str) -> list[str]:
             continue
         out.append(s)
     return out
+
+
+_GATE_RE = re.compile(r"^\s*(>=|<=|==|!=|>|<)\s*(-?\d+)\s*$")
+
+
+_OPS: dict[str, Callable[[int, int], bool]] = {
+    ">=": lambda a, b: a >= b,
+    "<=": lambda a, b: a <= b,
+    ">": lambda a, b: a > b,
+    "<": lambda a, b: a < b,
+    "==": lambda a, b: a == b,
+    "!=": lambda a, b: a != b,
+}
+
+
+def _parse_state_gates(value: Any, *, field: str, ctx: str) -> tuple[StateGate, ...]:
+    """Parse mapping of state_field -> comparison string.
+
+    Example:
+      requires_state: { energy: ">= 3", guilt: "<= 4" }
+    """
+    if value is None:
+        return ()
+    if not isinstance(value, dict):
+        raise ValueError(f"{ctx}: '{field}' must be a mapping of state_field -> condition")
+
+    gates: list[StateGate] = []
+    for k, raw in value.items():
+        if not isinstance(k, str):
+            raise ValueError(f"{ctx}: '{field}' keys must be strings (got {type(k).__name__})")
+        state_field = k.strip()
+        if state_field not in _STATE_FIELDS:
+            raise ValueError(f"{ctx}: '{field}' unknown state field '{state_field}'")
+
+        if isinstance(raw, int):
+            op = "=="
+            num = raw
+        elif isinstance(raw, str):
+            m = _GATE_RE.match(raw)
+            if not m:
+                raise ValueError(
+                    f"{ctx}: '{field}.{state_field}' must look like '>= 3' (got {raw!r})"
+                )
+            op = m.group(1)
+            num = int(m.group(2))
+        else:
+            raise ValueError(
+                f"{ctx}: '{field}.{state_field}' must be an int or comparison string "
+                f"(got {type(raw).__name__})"
+            )
+
+        gates.append(StateGate(field=state_field, op=op, value=num))
+
+    # Deterministic ordering independent of YAML map ordering.
+    gates.sort(key=lambda g: (g.field, g.op, g.value))
+    return tuple(gates)
+
+
+def _state_gate_true(g: StateGate, state: GameState) -> bool:
+    actual = getattr(state, g.field)
+    fn = _OPS.get(g.op)
+    if fn is None:
+        raise ValueError(f"Unknown operator: {g.op}")
+    return fn(int(actual), int(g.value))
 
 
 def _parse_delta(value: Any, *, ctx: str) -> dict[str, int]:
@@ -174,10 +279,20 @@ def load_story_text(text: str, source: str | None = None) -> Story:
             forbids_flags = tuple(
                 _as_str_list(c.get("forbids_flags", []), field="forbids_flags", ctx=cctx)
             )
-            sets_flags = tuple(_as_str_list(c.get("sets_flags", []), field="sets_flags", ctx=cctx))
-            clears_flags = tuple(
-                _as_str_list(c.get("clears_flags", []), field="clears_flags", ctx=cctx)
+            requires_state = _parse_state_gates(
+                c.get("requires_state", None), field="requires_state", ctx=cctx
             )
+            forbids_state = _parse_state_gates(
+                c.get("forbids_state", None), field="forbids_state", ctx=cctx
+            )
+            _raw_sets = c.get("sets_flags", None)
+            if _raw_sets is None:
+                _raw_sets = c.get("set_flags", [])
+            sets_flags = tuple(_as_str_list(_raw_sets, field="sets_flags", ctx=cctx))
+            _raw_clears = c.get("clears_flags", None)
+            if _raw_clears is None:
+                _raw_clears = c.get("clear_flags", [])
+            clears_flags = tuple(_as_str_list(_raw_clears, field="clears_flags", ctx=cctx))
 
             choices.append(
                 Choice(
@@ -188,6 +303,8 @@ def load_story_text(text: str, source: str | None = None) -> Story:
                     forbids_flags=forbids_flags,
                     sets_flags=sets_flags,
                     clears_flags=clears_flags,
+                    requires_state=requires_state,
+                    forbids_state=forbids_state,
                 )
             )
 
@@ -217,9 +334,108 @@ def load_story_text(text: str, source: str | None = None) -> Story:
     )
 
 
+def merge_includes(
+    text: str,
+    *,
+    source: str,
+    expand: Callable[[str], list[str]],
+    read: Callable[[str], str],
+) -> str:
+    """Return story YAML with any top-level `includes:` files merged in.
+
+    Folders and packs both load through this function, so they always agree.
+
+    - `expand(pattern)` returns matching story-relative POSIX paths, sorted.
+    - `read(name)` returns the text of one of those paths.
+
+    A story without `includes:` is returned unchanged, so its hash never moves.
+    """
+    try:
+        raw = yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        raise ValueError(_format_yaml_error(e, text, source)) from e
+
+    if not isinstance(raw, dict) or not raw.get("includes"):
+        return text
+
+    includes = raw["includes"]
+    if not isinstance(includes, list):
+        raise ValueError(f"{source}: root.includes must be a list of strings")
+
+    # Root scenes are optional if includes are present.
+    root_scenes = raw.get("scenes") or []
+    if not isinstance(root_scenes, list):
+        raise ValueError(f"{source}: root.scenes must be a list")
+    merged_scenes: list[object] = list(root_scenes)
+
+    for i, inc in enumerate(includes):
+        if not isinstance(inc, str) or not inc.strip():
+            raise ValueError(f"{source}: includes[{i}] must be a non-empty string")
+        pattern = inc.strip()
+        if pattern.startswith(("/", "\\")) or ".." in PurePosixPath(pattern).parts:
+            raise ValueError(f"{source}: include escapes story directory: {pattern}")
+
+        names = expand(pattern) if has_glob(pattern) else [pattern]
+        if not names:
+            raise ValueError(f"{source}: includes[{i}] matched no files: {pattern}")
+
+        for name in names:
+            inc_text = read(name)
+            try:
+                inc_raw = yaml.safe_load(inc_text)
+            except yaml.YAMLError as e:
+                raise ValueError(_format_yaml_error(e, inc_text, f"{source} -> {name}")) from e
+
+            # Included files are a mapping with `scenes: [...]` or a bare list of scenes.
+            if isinstance(inc_raw, dict) and "scenes" in inc_raw:
+                inc_raw = inc_raw["scenes"]
+            if inc_raw is None:
+                continue
+            if not isinstance(inc_raw, list):
+                raise ValueError(
+                    f"{source}: {name} must be a list of scenes (or mapping with 'scenes')"
+                )
+            merged_scenes.extend(inc_raw)
+
+    merged = {k: v for k, v in raw.items() if k != "includes"}
+    merged["scenes"] = merged_scenes
+    return yaml.safe_dump(merged, sort_keys=False, allow_unicode=True)
+
+
+def has_glob(pattern: str) -> bool:
+    return any(ch in pattern for ch in "*?[")
+
+
+def read_story_text(path: Path) -> str:
+    """Read a story file as YAML text, with any `includes:` already merged.
+
+    Entries are relative to the folder holding `path`, and may not leave it.
+    """
+    path = path.expanduser().resolve()
+    base_dir = path.parent
+
+    def _expand(pattern: str) -> list[str]:
+        return sorted(p.relative_to(base_dir).as_posix() for p in base_dir.glob(pattern))
+
+    def _read(name: str) -> str:
+        p = (base_dir / name).resolve()
+        if not p.is_relative_to(base_dir):
+            raise ValueError(f"{path}: include escapes story directory: {name}")
+        if not p.is_file():
+            raise ValueError(f"{path}: include not found: {name}")
+        return p.read_text(encoding="utf-8")
+
+    return merge_includes(
+        path.read_text(encoding="utf-8"), source=str(path), expand=_expand, read=_read
+    )
+
+
 def load_story(path: Path) -> Story:
-    """Load a story from a filesystem path."""
-    return load_story_text(path.read_text(encoding="utf-8"), source=str(path))
+    """Load a story from a filesystem path, merging any `includes:` files.
+
+    Duplicate scene IDs across files are a hard error.
+    """
+    return load_story_text(read_story_text(path), source=str(path))
 
 
 def load_scenes_text(text: str) -> dict[str, Scene]:
@@ -261,7 +477,19 @@ def _apply_delta(state: GameState, delta: dict[str, int]) -> GameState:
 
 
 def _choice_available(choice: Choice, state: GameState) -> bool:
-    return state.has_flags(choice.requires_flags) and not state.any_flags(choice.forbids_flags)
+    if not state.has_flags(choice.requires_flags):
+        return False
+    if state.any_flags(choice.forbids_flags):
+        return False
+
+    if choice.requires_state:
+        if not all(_state_gate_true(g, state) for g in choice.requires_state):
+            return False
+    if choice.forbids_state:
+        if any(_state_gate_true(g, state) for g in choice.forbids_state):
+            return False
+
+    return True
 
 
 def _filter_choices(scene: Scene, state: GameState) -> tuple[Choice, ...]:
@@ -286,7 +514,7 @@ def apply_choice(
     """
     scene = scenes[cur]
     transcript: list[str] = [f"[{scene.scene_id}]"]
-    transcript.extend(scene.text.splitlines())
+    transcript.extend(render_text(scene.text, state).splitlines())
 
     if scene.terminal:
         transcript.append("[end]")
@@ -314,14 +542,18 @@ def run(
     choose: ChoiceProvider,
     max_steps: int = 200,
 ) -> tuple[GameState, list[TranscriptLine]]:
-    st = state or GameState()
+    st: GameState
+    if state is None:
+        st = GameState()
+    else:
+        st = state
     cur = start
     transcript: list[TranscriptLine] = []
 
     for _ in range(max_steps):
         scene = scenes[cur]
         transcript.append(f"[{scene.scene_id}]")
-        transcript.extend(scene.text.splitlines())
+        transcript.extend(render_text(scene.text, st).splitlines())
 
         if scene.terminal:
             transcript.append("[end]")
@@ -333,7 +565,7 @@ def run(
 
         play_scene = Scene(
             scene_id=scene.scene_id,
-            text=scene.text,
+            text=render_text(scene.text, st),
             choices=available,
             terminal=False,
         )
