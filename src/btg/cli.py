@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import secrets
 from pathlib import Path
 from typing import Any
 
@@ -8,7 +9,17 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from .engine import Scene, Story, apply_choice, available_choices, load_story, load_story_text, run
+from .engine import (
+    Scene,
+    Story,
+    apply_choice,
+    available_choices,
+    load_story,
+    load_story_text,
+    read_story_text,
+    render_text,
+)
+from .generate import generate_story, list_genres, write_generated_story
 from .init_story import init_story
 from .lint import has_errors, lint_story
 from .pack import (
@@ -17,7 +28,7 @@ from .pack import (
     build_pack,
     pack_summary,
     read_pack_manifest,
-    read_pack_scenes_text,
+    read_pack_story_text,
     unpack_pack,
     verify_pack,
 )
@@ -66,22 +77,33 @@ def _load_story_from_source(scenes_path: str, pack_path: str, story_name: str) -
 
     if scenes_path:
         p = Path(scenes_path)
-        text = p.read_text(encoding="utf-8")
-        return text, load_story(p)
+        text = read_story_text(p)
+        return text, load_story_text(text, source=str(p))
 
     if pack_path:
-        text = read_pack_scenes_text(Path(pack_path))
+        text = read_pack_story_text(Path(pack_path))
         return text, load_story_text(text, source=f"pack:{pack_path}")
 
     if story_name:
         p = Path("stories") / story_name / "scenes.yaml"
         if not p.exists():
             raise FileNotFoundError(f"Story not found: {p}")
-        text = p.read_text(encoding="utf-8")
-        return text, load_story(p)
+        text = read_story_text(p)
+        return text, load_story_text(text, source=str(p))
 
     text = load_story_text_default()
     return text, load_story_text(text, source="game_content/scenes.yaml")
+
+
+def _print_next_steps(console: Console, scenes_path: Path) -> None:
+    """Suggest play and lint commands, using --story when the story is in stories/<name>."""
+    parts = scenes_path.parts
+    if len(parts) == 3 and parts[0] == "stories":
+        source = f"--story {parts[1]}"
+    else:
+        source = f"--scenes {scenes_path}"
+    console.print(f"Next: btg play {source}", soft_wrap=True)
+    console.print(f"Then: btg lint --strict {source}", soft_wrap=True)
 
 
 def _slug_from_pack_path(pack_path: Path) -> str:
@@ -129,11 +151,11 @@ def _interactive_play(
     while True:
         scene = scenes[cur]
         console.print()
-        console.print(Panel.fit(scene.text, title=scene.scene_id))
+        console.print(Panel.fit(render_text(scene.text, st), title=scene.scene_id))
 
         if scene.terminal:
             transcript_lines.append(f"[{scene.scene_id}]")
-            transcript_lines.extend(scene.text.splitlines())
+            transcript_lines.extend(render_text(scene.text, st).splitlines())
             transcript_lines.append("[end]")
             break
 
@@ -201,6 +223,13 @@ def main(argv: list[str] | None = None) -> int:
     play.add_argument("--scenes", default="", help="Path to scenes.yaml.")
     play.add_argument("--pack", default="", help="Path to a story pack zip.")
     play.add_argument("--story", default="", help="Story name under stories/ (e.g., starter).")
+    play.add_argument(
+        "scenes_path",
+        nargs="?",
+        default="",
+        help="Optional path to scenes.yaml (positional).",
+    )
+
     play.add_argument("--start", default="", help="Start scene id override.")
     play.add_argument("--save", default="", help="Optional autosave JSON path.")
 
@@ -216,6 +245,13 @@ def main(argv: list[str] | None = None) -> int:
     lint.add_argument("--pack", default="", help="Path to a story pack zip.")
     lint.add_argument("--story", default="", help="Story name under stories/ (e.g., starter).")
     lint.add_argument(
+        "scenes_path",
+        nargs="?",
+        default="",
+        help="Optional path to scenes.yaml (positional).",
+    )
+
+    lint.add_argument(
         "--strict", action="store_true", help="Treat warnings as errors (non-zero exit)."
     )
 
@@ -226,6 +262,13 @@ def main(argv: list[str] | None = None) -> int:
     replay.add_argument("--scenes", default="", help="Path to scenes.yaml.")
     replay.add_argument("--pack", default="", help="Path to a story pack zip.")
     replay.add_argument("--story", default="", help="Story name under stories/ (e.g., starter).")
+    replay.add_argument(
+        "scenes_path",
+        nargs="?",
+        default="",
+        help="Optional path to scenes.yaml (positional).",
+    )
+
     replay.add_argument("--start", default="", help="Start scene id override (optional).")
     replay.add_argument("--out", default="", help="Optional path to write transcript.")
     replay.add_argument(
@@ -236,6 +279,18 @@ def main(argv: list[str] | None = None) -> int:
     initp.add_argument("path", help="Directory to create (or reuse).")
     initp.add_argument("--title", default="My Story", help="Title to write into scenes.yaml.")
     initp.add_argument("--force", action="store_true", help="Overwrite existing files.")
+
+    genp = sub.add_parser(
+        "generate",
+        help="Generate an editable starter story (offline).",
+        description="Generate an editable starter story, offline. "
+        "The same genre and seed always give the same story.",
+    )
+    genp.add_argument("--genre", required=True, choices=list_genres(), help="Kind of story.")
+    genp.add_argument("--seed", type=int, help="Any whole number. Left out: one is chosen for you.")
+    genp.add_argument("--title", default="", help="Title to use instead of the generated one.")
+    genp.add_argument("--out", default="", help="Folder to create (default: stories/GENRE-SEED).")
+    genp.add_argument("--force", action="store_true", help="Overwrite existing files.")
 
     lspj = sub.add_parser("list-stories", help="List story projects under stories/.")
     lspj.add_argument(
@@ -308,18 +363,23 @@ def main(argv: list[str] | None = None) -> int:
             console.print(f"[red]ERROR[/red] {e}")
             return 2
         console.print(f"[green]OK[/green] Wrote story template to: {result.directory}")
-        # If the story lives under stories/<name>, suggest the --story shorthand.
+        _print_next_steps(console, result.scenes_path)
+        return 0
+
+    if args.cmd == "generate":
+        seed = secrets.randbelow(1_000_000) if args.seed is None else int(args.seed)
+        out_dir = Path(args.out) if args.out.strip() else Path("stories") / f"{args.genre}-{seed}"
         try:
-            rel = result.scenes_path.relative_to(Path("stories"))
-            story_name = rel.parts[0] if rel.parts else ""
-        except Exception:
-            story_name = ""
-        if story_name:
-            console.print(f"Next: btg play --story {story_name}")
-            console.print(f"Then: btg lint --strict --story {story_name}")
-        else:
-            console.print(f"Next: btg play --scenes {result.scenes_path}")
-            return 0
+            made = generate_story(str(args.genre), seed, title=str(args.title))
+            scenes_path = write_generated_story(out_dir, made, force=bool(args.force))
+        except Exception as e:  # noqa: BLE001
+            console.print(f"[red]ERROR[/red] {e}")
+            return 2
+        console.print(f"[green]OK[/green] Wrote a {made.genre} story to: {out_dir}")
+        console.print(f"Title: {made.title}", markup=False)
+        console.print(f"Seed:  {made.seed}")
+        _print_next_steps(console, scenes_path)
+        return 0
 
     if args.cmd == "pack-story":
         try:
@@ -366,7 +426,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "play":
         try:
-            story_text, story = _load_story_from_source(args.scenes, args.pack, args.story)
+            scenes_arg = args.scenes.strip() or args.scenes_path.strip()
+            story_text, story = _load_story_from_source(scenes_arg, args.pack, args.story)
         except Exception as e:  # noqa: BLE001
             console.print(f"[red]ERROR[/red] {e}")
             return 2
@@ -374,22 +435,13 @@ def main(argv: list[str] | None = None) -> int:
         start = args.start.strip() or story.start
         save_path = Path(args.save) if args.save.strip() else None
 
-        if save_path is None:
-
-            def choose(scene: Scene, state: GameState) -> int:
-                console.print()
-                console.print(Panel.fit(scene.text, title=scene.scene_id))
-                avail = available_choices(scene, state)
-                for i, ch in enumerate(avail, start=1):
-                    console.print(f"  {i}. {ch.label}")
-                return _prompt_choice(console, len(avail))
-
-            st1, _ = run(story.scenes, start, GameState(), choose, max_steps=400)
-            _print_state(console, st1, "Final State")
-            return 0
-
+        # Always use the interactive loop so terminal scene text is printed even without --save.
         return _interactive_play(
-            console, story.scenes, start=start, story_text=story_text, save_path=save_path
+            console,
+            story.scenes,
+            start=start,
+            story_text=story_text,
+            save_path=save_path,
         )
 
     if args.cmd == "resume":
@@ -431,7 +483,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "lint":
         try:
-            _story_text, story = _load_story_from_source(args.scenes, args.pack, args.story)
+            scenes_arg = args.scenes.strip() or args.scenes_path.strip()
+            _story_text, story = _load_story_from_source(scenes_arg, args.pack, args.story)
         except Exception as e:  # noqa: BLE001
             console.print(f"[red]ERROR[/red] {e}")
             return 2
@@ -457,7 +510,8 @@ def main(argv: list[str] | None = None) -> int:
         script = parse_script_file(Path(args.script))
 
         try:
-            story_text, _story = _load_story_from_source(args.scenes, args.pack, args.story)
+            scenes_arg = args.scenes.strip() or args.scenes_path.strip()
+            story_text, _story = _load_story_from_source(scenes_arg, args.pack, args.story)
         except Exception as e:  # noqa: BLE001
             console.print(f"[red]ERROR[/red] {e}")
             return 2

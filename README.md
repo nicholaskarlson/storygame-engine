@@ -33,6 +33,7 @@ This repo is meant to support a companion book for non-programmers: you can writ
 ## What you can do
 
 - **Play** a story in your terminal: `btg play`
+- **Generate** a complete starter story to change and share: `btg generate --genre mystery --seed 42`
 - **Write** your own story by editing a single YAML file: `stories/<name>/scenes.yaml`
 - **Validate** a story (catch authoring mistakes): `btg lint --strict --scenes ...`
 - **Share** a story as a deterministic pack: `btg pack-story ... --out dist/packs/<name>.pack.zip`
@@ -70,6 +71,7 @@ python -m venv .venv
 Start here:
 
 - **Authoring guide:** `docs/authoring.md`
+- **Starter story generator:** `docs/generator.md`
 - **Troubleshooting YAML:** `docs/troubleshooting.md`
 - **Share packs + gallery:** `docs/sharing.md`
 - **Command reference:** `docs/commands.md`

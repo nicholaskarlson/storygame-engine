@@ -1,7 +1,7 @@
 # Sharing stories (packs + gallery)
 
 This guide is for `storygame-engine` (CLI: `btg`).
-Website: storygame.ca
+Website: NEKpress.ca
 
 A **story pack** is a deterministic zip file that contains:
 
@@ -33,3 +33,15 @@ python scripts/build_packs.py
 ```
 
 This is designed for “proof-first” sharing: deterministic outputs and stable hashing.
+
+## Multi-file stories
+
+If your story uses `includes:` in `scenes.yaml`, keep the included files **inside the same story
+folder**. `btg pack-story` packs everything in the folder, and `btg verify-pack` checks that every
+`includes:` entry is present. Playing, linting and replaying a pack merges the files exactly as it
+does from a folder.
+
+## Sharing a generated story
+
+A story made with `btg generate` is an ordinary story folder, so it packs the same way. Before you
+share one, change its README: the generated version explains the secret and every ending.

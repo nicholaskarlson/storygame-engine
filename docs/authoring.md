@@ -1,7 +1,7 @@
 # Authoring guide (non-programmers)
 
 This guide is for `storygame-engine` (CLI: `btg`).
-Website: storygame.ca
+Website: NEKpress.ca
 
 You can build a complete story game by editing one file: **`scenes.yaml`**.
 
@@ -16,14 +16,55 @@ Each choice has:
 - `label` (what the player sees)
 - `goto` (scene id to transition to)
 - optional `delta` (changes to the player state)
-- optional flag changes (`set_flags`, `clear_flags`)
+- optional flag changes (`sets_flags`, `clears_flags`)
+  - Compatibility: `set_flags` and `clear_flags` are accepted as aliases.
 - optional `requires_flags` / `forbids_flags` (gates visibility)
+- optional numeric state gates (`requires_state`, `forbids_state`) for `day`, `energy`, `support`, `guilt`, `warmth`
+- optional numeric state deltas in `delta` for the same five fields
+
+## Numeric state gating
+
+In addition to flag gating, a choice can be gated on the five numeric state fields:
+
+- `day`
+- `energy`
+- `support`
+- `guilt`
+- `warmth`
+
+Use `requires_state` to **require** comparisons to be true, and `forbids_state` to **hide** a choice when a comparison is true.
+
+Example:
+
+```yaml
+choices:
+  - label: "Keep searching the floor."
+    goto: hallway_search
+    requires_state:
+      energy: ">= 3"
+      guilt: "<= 4"
+
+  - label: "Sit down. You're shaking."
+    goto: take_a_breath
+    forbids_state:
+      warmth: "< 2"
+```
+
+Supported operators: `>=` `<=` `>` `<` `==` `!=`
+
+Tip: This feature is meant to avoid “threshold flags” like `too_tired`. You can gate directly on `energy` instead.
 
 ## Create a new story
 
 ```bash
 btg init-story stories/my_story --title "My Story"
 btg list-stories
+```
+
+Or start from a complete, playable story instead of a small template (see `docs/generator.md`):
+
+```bash
+btg generate --genre ghost --seed 7
 ```
 
 Then edit:
@@ -46,6 +87,31 @@ btg play --story my_story
 btg play --scenes stories/my_story/scenes.yaml
 ```
 
+## Text templating
+
+Scene text supports tiny, deterministic templates. You can reference the current state values directly in the prose:
+
+- `{day}`
+- `{energy}`
+- `{support}`
+- `{guilt}`
+- `{warmth}`
+- `{flags}` (sorted list of active flags, or `(none)`)
+
+Example:
+
+```yaml
+- id: status_check
+  text: >
+    You check the meter. Energy={energy}. Day={day}.
+    Flags now: {flags}
+  choices:
+    - label: "Continue."
+      goto: next_scene
+```
+
+To include literal braces in text, escape them as `{{` and `}}`.
+
 ## Minimal example
 
 ```yaml
@@ -61,7 +127,7 @@ scenes:
     choices:
       - label: Say hello to the neighbor
         goto: neighbor
-        set_flags: [met_neighbor]
+        sets_flags: [met_neighbor]
         delta: { warmth: +1 }
 
       - label: Go back inside
@@ -95,3 +161,33 @@ The engine tracks a small “day 1” state:
 - Prefer **many small scenes** over one large “wall of text”.
 - Use flags to represent “facts” that matter later.
 - Use `btg lint --strict` often.
+
+## Multi-file stories
+
+For larger projects, you can split scenes across multiple YAML files. This works the same way
+from a folder and from a story pack.
+
+In your `scenes.yaml` (the required entrypoint), add an `includes:` list. Entries are
+relative to the folder containing `scenes.yaml`. Glob patterns are allowed and are
+expanded deterministically (sorted by POSIX path).
+
+Example:
+
+```yaml
+schema_version: 1
+title: "The Night Key"
+start: lobby_arrival
+flags: [found_master_key]
+
+includes:
+  - scenes/act*.yaml
+```
+
+Each included file may be either:
+- a mapping with a `scenes:` list, or
+- a bare YAML list of scene objects.
+
+Notes:
+- Includes may not escape the story directory (no `../`).
+- `*` matches inside one folder. Use `**` to reach into folders below it.
+- Duplicate scene IDs across files are a hard error.
